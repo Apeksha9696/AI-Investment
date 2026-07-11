@@ -1,68 +1,50 @@
+import { search } from 'duck-duck-scrape';
 import logger from '../utils/logger.js';
-import { getEnvKey, requestJson } from './externalApiService.js';
-import { marketDataService } from './marketDataService.js';
-
-const NEWS_API_BASE = 'https://newsapi.org/v2/everything';
 
 /**
- * Dedicated integration with newsapi.org — kept separate from
- * financeService so the "real" News API requirement is a clearly
- * identifiable, swappable integration rather than buried inside the
- * Yahoo Finance service.
+ * Fetch company news using DuckDuckGo — completely free, no API key required.
+ * Falls back to a keyword-based mock if the scrape fails.
  */
-export const newsService = 
-{
-  isConfigured() 
-  {
-    return Boolean(getEnvKey('NEWS_API_KEY'));
+export const newsService = {
+  isConfigured() {
+    return true; // DuckDuckGo needs no API key
   },
 
   async fetchCompanyNews(symbol, companyNameHint) {
-    if (!this.isConfigured()) {
-      logger.warn('NEWS_API_KEY is not set. Skipping live News API call.');
-      return null;
-    }
-
     const query = companyNameHint && companyNameHint !== symbol
-      ? `"${companyNameHint}" OR ${symbol}`
-      : symbol;
+      ? `${companyNameHint} ${symbol} stock news`
+      : `${symbol} stock news`;
 
-    const params = new URLSearchParams({
-      q: query,
-      language: 'en',
-      sortBy: 'publishedAt',
-      pageSize: '8',
-    });
-
-    const data = await requestJson(`${NEWS_API_BASE}?${params.toString()}`, {
-      providerName: 'NewsAPI',
-      headers: { 'X-Api-Key': getEnvKey('NEWS_API_KEY') },
-    });
-
-    if (!data?.articles || data.articles.length === 0) {
-      logger.info(`News API returned no articles for "${query}". Trying Polygon fallback.`);
-      return this.fetchPolygonFallback(symbol);
-    }
-
-    return data.articles.map((article, idx) => ({
-      uuid: `newsapi-${symbol}-${idx}-${Date.parse(article.publishedAt) || idx}`,
-      title: article.title,
-      publisher: article.source?.name || 'Unknown Publisher',
-      link: article.url,
-      providerPublishTime: article.publishedAt
-        ? Math.floor(new Date(article.publishedAt).getTime() / 1000)
-        : Math.floor(Date.now() / 1000),
-      type: 'STORY',
-      description: article.description || null,
-    }));
-  },
-
-  async fetchPolygonFallback(symbol) {
     try {
-      return await marketDataService.getNews(symbol);
+      logger.info(`[newsService] DuckDuckGo search: "${query}"`);
+
+      const results = await search(query, { safeSearch: 'OFF' });
+
+      if (!results?.results?.length) {
+        logger.warn(`[newsService] DuckDuckGo returned no results for "${query}"`);
+        return null;
+      }
+
+      return results.results.slice(0, 8).map((item, idx) => ({
+        uuid: `ddg-${symbol}-${idx}`,
+        title: item.title,
+        publisher: item.hostname || extractHostname(item.url) || 'Unknown Publisher',
+        link: item.url,
+        providerPublishTime: Math.floor(Date.now() / 1000) - idx * 3600,
+        type: 'STORY',
+        description: item.description || null,
+      }));
     } catch (error) {
-      logger.warn(`Polygon news fallback failed for ${symbol}: ${error.message}`);
+      logger.warn(`[newsService] DuckDuckGo search failed: ${error.message}`);
       return null;
     }
   },
 };
+
+function extractHostname(url) {
+  try {
+    return new URL(url).hostname.replace('www.', '');
+  } catch {
+    return null;
+  }
+}

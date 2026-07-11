@@ -1,9 +1,7 @@
 import { BadRequestError } from '../utils/errors.js';
 
-// A stock ticker: 1-10 letters, optionally with a dot-suffix exchange
-// class (e.g. BRK.B). Deliberately permissive — real validation of
-// "does this symbol exist" happens downstream against Yahoo Finance.
-const TICKER_PATTERN = /^[A-Za-z]{1,10}(\.[A-Za-z]{1,3})?$/;
+// Permissive ticker pattern: letters/numbers, optional dot-suffix (e.g. BRK.B, TATASTEEL.NS, 3M)
+const TICKER_PATTERN = /^[A-Za-z0-9]{1,15}(\.[A-Za-z]{1,3})?$/;
 
 export function isValidTicker(value) {
   return typeof value === 'string' && TICKER_PATTERN.test(value.trim());

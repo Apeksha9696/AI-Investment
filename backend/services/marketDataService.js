@@ -2,11 +2,79 @@ import YahooFinanceClass from 'yahoo-finance2';
 import logger from '../utils/logger.js';
 import { getEnvKey, requestJson, runProviderPool } from './externalApiService.js';
 
-const yahooFinance = typeof YahooFinanceClass === 'function'
-  ? new YahooFinanceClass()
-  : YahooFinanceClass;
+const yahooFinance = new YahooFinanceClass({
+  suppressNotices: ['yahooSurvey'],
+});
 
 const symbolToSlug = (symbol) => symbol.toUpperCase().trim();
+
+// Exchange suffixes to try for international stocks when bare symbol fails
+const EXCHANGE_SUFFIXES = ['.NS', '.BO', '.L', '.DE', '.PA', '.HK', '.AX', '.TO', '.F', '.SW'];
+
+// Cache resolved symbols to avoid repeated Yahoo calls
+const resolvedSymbolCache = new Map();
+
+// Known Indian/international stock mappings for instant resolution
+const KNOWN_EXCHANGE_MAP = {
+  // Indian NSE stocks
+  TATASTEEL: 'TATASTEEL.NS', RELIANCE: 'RELIANCE.NS', INFY: 'INFY.NS',
+  WIPRO: 'WIPRO.NS', HDFCBANK: 'HDFCBANK.NS', ICICIBANK: 'ICICIBANK.NS',
+  TCS: 'TCS.NS', HINDUNILVR: 'HINDUNILVR.NS', BAJFINANCE: 'BAJFINANCE.NS',
+  SBIN: 'SBIN.NS', ADANIENT: 'ADANIENT.NS', ADANIPORTS: 'ADANIPORTS.NS',
+  MARUTI: 'MARUTI.NS', SUNPHARMA: 'SUNPHARMA.NS', TITAN: 'TITAN.NS',
+  ULTRACEMCO: 'ULTRACEMCO.NS', ASIANPAINT: 'ASIANPAINT.NS', KOTAKBANK: 'KOTAKBANK.NS',
+  AXISBANK: 'AXISBANK.NS', LT: 'LT.NS', NESTLEIND: 'NESTLEIND.NS',
+  POWERGRID: 'POWERGRID.NS', NTPC: 'NTPC.NS', ONGC: 'ONGC.NS',
+  COALINDIA: 'COALINDIA.NS', JSWSTEEL: 'JSWSTEEL.NS', HINDALCO: 'HINDALCO.NS',
+  TATAMOTORS: 'TATAMOTORS.NS', BAJAJFINSV: 'BAJAJFINSV.NS', TECHM: 'TECHM.NS',
+  HCLTECH: 'HCLTECH.NS', INDUSINDBK: 'INDUSINDBK.NS', DIVISLAB: 'DIVISLAB.NS',
+  DRREDDY: 'DRREDDY.NS', CIPLA: 'CIPLA.NS', EICHERMOT: 'EICHERMOT.NS',
+  BRITANNIA: 'BRITANNIA.NS', HEROMOTOCO: 'HEROMOTOCO.NS', APOLLOHOSP: 'APOLLOHOSP.NS',
+  // UK stocks
+  HSBA: 'HSBA.L', BP: 'BP.L', SHEL: 'SHEL.L', AZN: 'AZN.L', GSK: 'GSK.L',
+  // German stocks
+  SAP: 'SAP.DE', BMW: 'BMW.DE', VOW3: 'VOW3.DE', SIE: 'SIE.DE',
+};
+
+// Resolve a bare symbol to the correct Yahoo Finance symbol
+const resolveYahooSymbol = async (symbol) => {
+  if (symbol.includes('.')) return symbol;
+
+  // Check cache first
+  if (resolvedSymbolCache.has(symbol)) return resolvedSymbolCache.get(symbol);
+
+  // Check known map for instant resolution
+  if (KNOWN_EXCHANGE_MAP[symbol]) {
+    resolvedSymbolCache.set(symbol, KNOWN_EXCHANGE_MAP[symbol]);
+    return KNOWN_EXCHANGE_MAP[symbol];
+  }
+
+  // Try bare symbol (US stocks work without suffix)
+  try {
+    const q = await yahooFinance.quote(symbol, {}, { validateResult: false });
+    if (q?.regularMarketPrice && q.regularMarketPrice > 0) {
+      resolvedSymbolCache.set(symbol, symbol);
+      return symbol;
+    }
+  } catch { /* continue to suffix search */ }
+
+  // Try suffixes sequentially (not parallel to avoid rate limits)
+  for (const suffix of EXCHANGE_SUFFIXES) {
+    try {
+      const sym = symbol + suffix;
+      const q = await yahooFinance.quote(sym, {}, { validateResult: false });
+      if (q?.regularMarketPrice && q.regularMarketPrice > 0) {
+        logger.info(`[resolveYahooSymbol] ${symbol} → ${sym}`);
+        resolvedSymbolCache.set(symbol, sym);
+        return sym;
+      }
+    } catch { /* try next */ }
+  }
+
+  // Could not resolve — return original
+  resolvedSymbolCache.set(symbol, symbol);
+  return symbol;
+};
 
 const normalizeQuote = ({ symbol, companyName, price, change, changePercent, marketCap, peRatio, eps, fiftyTwoWeekHigh, fiftyTwoWeekLow, volume, averageVolume, currency, exchange }) => ({
   symbol,
@@ -535,10 +603,10 @@ const polygonHistorical = async (symbol, rangeDays) => {
 const fmpSearch = async (query) => {
   const apiKey = getEnvKey('FMP_API_KEY');
   if (!apiKey) return null;
+  // Search without exchange filter to cover global stocks
   const url = buildUrl('https://financialmodelingprep.com/api/v3/search', {
     query,
     limit: 10,
-    exchange: 'NASDAQ',
     apikey: apiKey,
   });
   const data = await requestJson(url, { providerName: 'FMP/Search' });
@@ -643,51 +711,47 @@ export const marketDataService = {
     const trimmed = query?.trim();
     if (!trimmed) return [];
 
+    // Yahoo search first — covers global exchanges (NSE, BSE, LSE, etc.)
+    try {
+      const yahooResult = await yahooFinance.search(trimmed, { newsCount: 0, quotesCount: 10 });
+      const yahooQuotes = (yahooResult?.quotes || []).filter(q => q.symbol).map((q) => ({
+        symbol: q.symbol,
+        name: q.shortname || q.longname || q.symbol,
+        exchDisp: q.exchDisp || q.exchange || 'N/A',
+        typeDisp: q.typeDisp || q.quoteType || 'Equity',
+      }));
+      if (yahooQuotes.length > 0) return yahooQuotes;
+    } catch (error) {
+      logger.warn(`Yahoo Search failed: ${error.message}`);
+    }
+
     const results = await Promise.all([
       fmpSearch(trimmed),
       twelveDataSearch(trimmed),
-      polygonSearch(trimmed),
       finnHubSearch(trimmed),
     ]);
-
     const firstMatch = results.find((value) => isSearchValid(value));
     if (firstMatch) return firstMatch;
 
-    const fallback = searchDefaults(trimmed);
-    if (fallback.length > 0) return fallback;
-
-    try {
-      const yahooResult = await yahooFinance.search(trimmed, { newsCount: 0 });
-      return (yahooResult?.quotes || []).map((quote) => ({
-        symbol: quote.symbol,
-        name: quote.shortname || quote.longname || quote.symbol,
-        exchDisp: quote.exchDisp || quote.exchange || 'N/A',
-        typeDisp: quote.typeDisp || quote.quoteType || 'Equity',
-      }));
-    } catch (error) {
-      logger.warn(`Yahoo Search fallback failed: ${error.message}`);
-      return [];
-    }
+    return searchDefaults(trimmed);
   },
 
   async getQuote(symbol) {
     const sym = symbolToSlug(symbol);
+    const resolvedSym = await resolveYahooSymbol(sym);
+    logger.info(`[marketDataService] getQuote: ${sym} → resolved: ${resolvedSym}`);
 
-    // Fetch all providers in parallel and merge results so every field gets populated
-    const [avQuote, fhQuote, fmpQ, tdQuote, polyQuote, yahooQ] = await Promise.all([
+    const [avQuote, fhQuote, fmpQ, tdQuote, yahooQ] = await Promise.all([
       alphaVantageQuote(sym),
       finnHubQuote(sym),
       fmpQuote(sym),
       twelveDataQuote(sym),
-      polygonQuote(sym),
-      yahooQuote(sym),
+      yahooQuote(resolvedSym),
     ]);
 
-    // Priority order: FMP and Yahoo have the most complete data (marketCap, PE, EPS)
-    const sources = [fmpQ, yahooQ, tdQuote, avQuote, fhQuote, polyQuote].filter(Boolean);
+    const sources = [yahooQ, fmpQ, tdQuote, avQuote, fhQuote].filter(Boolean);
     if (sources.length === 0) return null;
 
-    // Merge: for each field, use the first non-null value across all sources
     const merged = {};
     const fields = ['symbol', 'companyName', 'price', 'change', 'changePercent', 'marketCap', 'peRatio', 'eps', 'fiftyTwoWeekHigh', 'fiftyTwoWeekLow', 'volume', 'averageVolume', 'currency', 'exchange'];
     for (const field of fields) {
@@ -698,27 +762,34 @@ export const marketDataService = {
         }
       }
     }
+    // Always use the original user-entered symbol for display
+    merged.symbol = sym;
 
     return isQuoteValid(merged) ? merged : null;
   },
 
   async getCompanyDetails(symbol) {
     const sym = symbolToSlug(symbol);
-    const profiles = (await Promise.all([
+    const resolvedSym = await resolveYahooSymbol(sym);
+    logger.info(`[marketDataService] getCompanyDetails: ${sym} → resolved: ${resolvedSym}`);
+
+    const [fmpP, fhP, avP, polyP, yahooDetails] = await Promise.all([
       fmpProfile(sym),
       finnHubProfile(sym),
       alphaVantageOverview(sym),
       polygonTicker(sym),
-    ])).filter(Boolean);
+      yahooFinance.quoteSummary(resolvedSym, {
+        modules: ['summaryProfile', 'defaultKeyStatistics', 'financialData'],
+      }).catch(() => null),
+    ]);
 
-    let profile = mergeProfile(...profiles);
-    if (!isProfileValid(profile) && profiles.length === 0) {
-      try {
-        const yahooDetails = await yahooFinance.quoteSummary(sym, { modules: ['summaryProfile', 'defaultKeyStatistics', 'financialData'] });
-        const summary = yahooDetails?.summaryProfile || {};
-        const stats = yahooDetails?.defaultKeyStatistics || {};
-        const financial = yahooDetails?.financialData || {};
-        profile = {
+    let yahooProfile = null;
+    if (yahooDetails) {
+      const summary = yahooDetails.summaryProfile || {};
+      const stats = yahooDetails.defaultKeyStatistics || {};
+      const financial = yahooDetails.financialData || {};
+      if (summary.longBusinessSummary || summary.sector) {
+        yahooProfile = {
           sector: summary.sector || null,
           industry: summary.industry || null,
           website: summary.website || null,
@@ -726,28 +797,21 @@ export const marketDataService = {
           employees: summary.fullTimeEmployees || null,
           city: summary.city || null,
           country: summary.country || null,
-          beta: stats.beta || null,
-          profitMargin: financial.profitMargins || null,
-          operatingMargin: financial.operatingMargins || null,
-          returnOnAssets: financial.returnOnAssets || null,
-          returnOnEquity: financial.returnOnEquity || null,
-          revenueGrowth: financial.revenueGrowth || null,
-          debtToEquity: financial.debtToEquity || null,
-          freeCashflow: financial.freeCashflow || null,
-          totalCash: financial.totalCash || null,
-          totalDebt: financial.totalDebt || null,
+          beta: parseNumeric(stats.beta) || null,
+          profitMargin: parseNumeric(financial.profitMargins) || null,
+          operatingMargin: parseNumeric(financial.operatingMargins) || null,
+          returnOnAssets: parseNumeric(financial.returnOnAssets) || null,
+          returnOnEquity: parseNumeric(financial.returnOnEquity) || null,
+          revenueGrowth: parseNumeric(financial.revenueGrowth) || null,
+          debtToEquity: parseNumeric(financial.debtToEquity) || null,
+          freeCashflow: parseNumeric(financial.freeCashflow) || null,
+          totalCash: parseNumeric(financial.totalCash) || null,
+          totalDebt: parseNumeric(financial.totalDebt) || null,
         };
-      } catch (error) {
-        logger.warn(`Yahoo details fallback failed for ${sym}: ${error.message}`);
       }
     }
 
-    // Previously this always returned an object filled with 'N/A' /
-    // 'No summary available.' placeholders, which are strings — so
-    // financeService's isValidProfile check ("description is a string")
-    // accepted this as valid data and its much richer MOCK_PROFILES
-    // fallback never ran. Return null when we truly have nothing, so
-    // financeService can use its own fallback instead.
+    const profile = mergeProfile(fmpP, avP, fhP, polyP, yahooProfile);
     if (!isProfileValid(profile)) return null;
 
     const quote = await this.getQuote(sym);
@@ -775,11 +839,59 @@ export const marketDataService = {
 
   async getFinancials(symbol) {
     const sym = symbolToSlug(symbol);
+    const resolvedSym = await resolveYahooSymbol(sym);
+
+    // Use fundamentalsTimeSeries — the correct module since Nov 2024
+    try {
+      const [annualData, balanceData, cashData] = await Promise.all([
+        yahooFinance.quoteSummary(resolvedSym, { modules: ['incomeStatementHistory'] }).catch(() => null),
+        yahooFinance.quoteSummary(resolvedSym, { modules: ['balanceSheetHistory'] }).catch(() => null),
+        yahooFinance.quoteSummary(resolvedSym, { modules: ['cashflowStatementHistory'] }).catch(() => null),
+      ]);
+
+      // Try fundamentalsTimeSeries for annual financials
+      const timeSeries = await yahooFinance.fundamentalsTimeSeries(resolvedSym, {
+        type: 'annual',
+        period1: '2021-01-01',
+      }).catch(() => null);
+
+      if (timeSeries && timeSeries.length > 0) {
+        const rows = timeSeries.slice(0, 4).reverse();
+        return {
+          incomeStatement: rows.map(r => ({
+            date: parseDate(r.date),
+            totalRevenue: parseNumeric(r.TotalRevenue),
+            grossProfit: parseNumeric(r.GrossProfit),
+            operatingIncome: parseNumeric(r.OperatingIncome),
+            netIncome: parseNumeric(r.NetIncome),
+            ebit: parseNumeric(r.EBIT),
+          })),
+          balanceSheet: rows.map(r => ({
+            date: parseDate(r.date),
+            totalAssets: parseNumeric(r.TotalAssets),
+            totalLiabilities: parseNumeric(r.TotalLiabilitiesNetMinorityInterest),
+            totalStockholderEquity: parseNumeric(r.StockholdersEquity),
+            cash: parseNumeric(r.CashAndCashEquivalents),
+            longTermDebt: parseNumeric(r.LongTermDebt),
+          })),
+          cashFlow: rows.map(r => ({
+            date: parseDate(r.date),
+            operatingCashflow: parseNumeric(r.OperatingCashFlow),
+            investingCashflow: parseNumeric(r.InvestingCashFlow),
+            financingCashflow: parseNumeric(r.FinancingCashFlow),
+            capitalExpenditures: parseNumeric(r.CapitalExpenditure),
+            freeCashFlow: parseNumeric(r.FreeCashFlow),
+          })),
+        };
+      }
+    } catch (e) {
+      logger.warn(`[Yahoo/Financials] fundamentalsTimeSeries failed for ${resolvedSym}: ${e.message}`);
+    }
+
     const financials = await runProviderPool(
-      [() => fetchFmpFinancialStatements(sym), () => finnHubFinancials(sym), () => polygonFinancials(sym)],
+      [() => fetchFmpFinancialStatements(sym), () => finnHubFinancials(sym)],
       isFinancialsValid,
     );
-
     if (financials) return financials;
 
     logger.warn(`All live financial providers failed for ${sym}. Generating fallback financial data.`);
@@ -804,12 +916,37 @@ export const marketDataService = {
 
   async getHistoricalData(symbol, range = '1M') {
     const sym = symbolToSlug(symbol);
+    const resolvedSym = await resolveYahooSymbol(sym);
     const { interval, days } = rangeToInterval(range);
+
+    // Try Yahoo historical first — works for any global stock
+    try {
+      const period2 = new Date();
+      const period1 = new Date();
+      period1.setDate(period2.getDate() - days - 10);
+      const yahooHistory = await yahooFinance.historical(resolvedSym, {
+        period1: period1.toISOString().split('T')[0],
+        period2: period2.toISOString().split('T')[0],
+        interval: days <= 7 ? '1d' : '1d',
+      });
+      if (Array.isArray(yahooHistory) && yahooHistory.length > 0) {
+        return yahooHistory.slice(-days).map(r => ({
+          date: parseDate(r.date),
+          open: parseNumeric(r.open),
+          high: parseNumeric(r.high),
+          low: parseNumeric(r.low),
+          close: parseNumeric(r.close),
+          volume: parseNumeric(r.volume),
+        }));
+      }
+    } catch (e) {
+      logger.warn(`[Yahoo/Historical] failed for ${resolvedSym}: ${e.message}`);
+    }
+
     const history = await runProviderPool(
       [() => twelveDataHistorical(sym, interval, days), () => alphaVantageHistorical(sym, interval, days), () => polygonHistorical(sym, days)],
       isHistoricalValid,
     );
-
     if (history) return history.slice(-days);
 
     logger.warn(`All live historical providers failed for ${sym}. Falling back to mock historical chart data.`);

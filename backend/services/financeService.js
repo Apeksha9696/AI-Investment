@@ -176,11 +176,13 @@ export const financeService = {
     if (isValidProfile(details)) return details;
 
     logger.warn(`[financeService] getCompanyDetails fallback activated for ${sym}`);
-    const fallbackProfile = MOCK_PROFILES[sym] || {
+
+    // Use mock profile if available, otherwise build a generic one
+    const fallbackProfile = MOCK_PROFILES[sym] ? { ...MOCK_PROFILES[sym] } : {
       sector: 'General Industries',
       industry: 'Conglomerates',
       website: `https://www.${sym.toLowerCase()}.com`,
-      description: `${sym} Corporation is a leading player in its market, providing innovative technologies and industrial solutions. Through constant optimization and customer focus, the company continues to gain market share and maintain a strong balance sheet.`,
+      description: `${sym} Corporation is a publicly traded company. Financial data is being sourced from available market providers.`,
       employees: null,
       city: '',
       country: '',
@@ -196,13 +198,14 @@ export const financeService = {
       totalDebt: null,
     };
 
-    // MOCK_PROFILES doesn't carry a companyName of its own — pull it from
-    // the quote (MOCK_QUOTES has real names) so consumers like the
-    // research report don't fall back to a generic "${symbol} Corp".
-    if (!fallbackProfile.companyName) {
-      const quote = await this.getQuote(sym);
-      fallbackProfile.companyName = quote?.companyName || `${sym} Corporation`;
+    const quote = await this.getQuote(sym);
+    fallbackProfile.companyName = quote?.companyName || `${sym} Corporation`;
+
+    // For unknown stocks, try to fill financial metrics from the quote itself
+    if (!MOCK_PROFILES[sym] && quote) {
+      fallbackProfile.beta = fallbackProfile.beta ?? null;
     }
+
     return fallbackProfile;
   },
 

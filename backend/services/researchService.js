@@ -1,5 +1,6 @@
 import { StateGraph, Annotation, START, END } from "@langchain/langgraph";
 import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
+import { GoogleGenerativeAI } from "@google/generative-ai";
 import { financeService } from "./financeService.js";
 import { getEnvKey } from "./externalApiService.js";
 import logger from "../utils/logger.js";
@@ -15,28 +16,27 @@ import logger from "../utils/logger.js";
 const GEMINI_TIMEOUT_MS = 15000; // 15 seconds
 
 export async function invokeModelWithTimeout(model, prompt, timeoutMs = GEMINI_TIMEOUT_MS) {
-  if (!model) {
-    throw new Error("Model is not initialized");
+  // Try LangChain wrapper first
+  if (model) {
+    try {
+      const invokePromise = model.invoke(prompt);
+      const timeoutPromise = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(`Gemini timeout after ${timeoutMs}ms`)), timeoutMs)
+      );
+      const response = await Promise.race([invokePromise, timeoutPromise]);
+      return response;
+    } catch (error) {
+      logger.warn(`[Gemini/LangChain] failed: ${error.message}. Trying native SDK...`);
+    }
   }
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    // Create a promise that races the actual invoke against the timeout
-    const invokePromise = model.invoke(prompt);
-
-    // Note: @langchain/google-genai doesn't natively support AbortController,
-    // but we can still race it against a timeout promise
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error(`Gemini API timeout after ${timeoutMs}ms`)), timeoutMs)
-    );
-
-    return await Promise.race([invokePromise, timeoutPromise]);
-  } finally {
-    clearTimeout(timeoutId);
-    controller.abort();
+  // Fall back to native @google/generative-ai SDK
+  const nativeText = await invokeNativeGemini(prompt);
+  if (nativeText) {
+    return { content: nativeText };
   }
+
+  throw new Error("Both LangChain and native Gemini SDK failed");
 }
 
 // ==========================================
@@ -142,27 +142,40 @@ export const ResearchState = Annotation.Root({
   }),
 });
 
-// Helper to initialize Gemini Chat model
+// Helper to initialize Gemini model — tries LangChain wrapper first,
+// falls back to the native @google/generative-ai SDK.
 export const getModel = () => {
   const apiKey = getEnvKey("GEMINI_API_KEY");
   if (!apiKey) {
-    logger.warn("GEMINI_API_KEY is empty. The AI Agent will use high-fidelity expert simulation fallbacks.");
+    logger.warn("GEMINI_API_KEY is not set. AI nodes will use rule-based fallbacks.");
     return null;
   }
-
-  // CRITICAL FIX #5: Validate API key format (standard Google AI Studio format is AIzaSy...)
-  if (!apiKey.startsWith("AIza") && !apiKey.startsWith("AQ.")) {
-    logger.warn(`GEMINI_API_KEY appears to have non-standard format (expected 'AIza...' or 'AQ...'). Key starts with: '${apiKey.substring(0, 10)}...'. This may cause authentication issues.`);
-  }
-
   try {
-    return new ChatGoogleGenerativeAI({
+    const model = new ChatGoogleGenerativeAI({
       apiKey,
       modelName: "gemini-2.5-flash",
       temperature: 0.2,
     });
+    logger.info("[Gemini] Initialized via @langchain/google-genai (Google AI Studio)");
+    return model;
   } catch (error) {
-    logger.error("Failed to initialize Gemini Model:", error);
+    logger.error(`[Gemini] LangChain init failed: ${error.message}`);
+    return null;
+  }
+};
+
+// Native Google AI Studio SDK invocation — used as a direct fallback
+// when the LangChain wrapper fails or times out.
+export const invokeNativeGemini = async (prompt) => {
+  const apiKey = getEnvKey("GEMINI_API_KEY");
+  if (!apiKey) return null;
+  try {
+    const genAI = new GoogleGenerativeAI(apiKey);
+    const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
+    const result = await model.generateContent(prompt);
+    return result.response.text();
+  } catch (error) {
+    logger.error(`[Gemini/Native] invocation failed: ${error.message}`);
     return null;
   }
 };
