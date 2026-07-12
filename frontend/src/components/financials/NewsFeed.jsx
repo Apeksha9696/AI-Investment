@@ -35,7 +35,7 @@ export default function NewsFeed({ news, isLoading }) {
                     {item.title}
                   </p>
                   <p className="text-xs text-navy-600 mt-2 font-medium">
-                    {item.publisher} · {formatRelativeTime(item.providerPublishTime)}
+                    {item.publisher?.name ?? item.publisher} · {formatRelativeTime(item.providerPublishTime)}
                   </p>
                 </div>
                 <ExternalLink className="w-4 h-4 text-navy-400 group-hover:text-brand-600 shrink-0 mt-1 transition-colors" />
